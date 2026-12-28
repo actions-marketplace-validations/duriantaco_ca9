@@ -10,7 +10,7 @@ ca9 supports two kinds of input:
 - Existing SCA reports from tools such as Snyk, Dependabot, Trivy, Grype,
   OSV-Scanner, and pip-audit.
 - Repository or environment dependency inventory scanned directly against OSV.dev with `ca9 scan`.
-- Package inventory from manifests, `fyn.lock`, and npm `package-lock.json` with `ca9 inventory` and `ca9 vet`.
+- Package inventory from manifests, `fyn.lock`, npm `package-lock.json`, and pnpm `pnpm-lock.yaml` v9 with `ca9 inventory` and `ca9 vet`.
 
 It can also emit multiple output formats for humans, CI systems, code scanning, VEX workflows, and SBOM enrichment.
 
@@ -115,10 +115,13 @@ ca9 scan --repo . --max-osv-workers 16
 
 ## Input: Package inventory and lockfiles
 
-`ca9 inventory` and `ca9 vet` use the normalized inventory model. When `fyn.lock` or npm
-`package-lock.json` is present, ca9 reads it natively and extracts resolved packages,
-dependency edges, artifact URLs, artifact hashes or integrity values, source registries,
-groups, and markers or npm dependency classes.
+`ca9 inventory` and `ca9 vet` read `fyn.lock`, npm `package-lock.json`, and pnpm
+`pnpm-lock.yaml` v9. They extract resolved packages, dependency edges, and artifact
+evidence recorded in the lockfile. pnpm inventory includes workspace links, peer
+dependency variants, and the separate package-manager document when present.
+When pnpm records an integrity pin without a tarball URL, ca9 retains the pin.
+Use `ca9 vet --scan-artifacts --pnpm-registry URL` to locate the upstream archive
+at the selected registry and verify it against that pin.
 
 ```bash
 ca9 inventory --repo . -f json
@@ -211,6 +214,11 @@ Generate prioritized remediation actions:
 ca9 check snyk-report.json --repo . -f remediation -o remediation.json
 ```
 
+For a reachable finding, ca9 selects the lowest reported patch newer than the
+installed version that falls outside the advisory's affected ranges. If the
+report gives only a version range for the installed package, ca9 keeps the
+scanner's patch candidates available for review.
+
 ### Action plan
 
 Generate a CI/CD decision object:
@@ -219,6 +227,11 @@ Generate a CI/CD decision object:
 ca9 check snyk-report.json --repo . -f action-plan -o action-plan.json
 ca9 action-plan snyk-report.json --repo . -o action-plan.json
 ```
+
+Upgrade actions list the reachable advisory IDs for each package and installed
+version. If their reported fixes establish a common target, the plan recommends
+one upgrade. Otherwise a review action lists the individual fixes. Project
+dependency constraints still need to be checked when applying the upgrade.
 
 ### SBOM enrichment
 

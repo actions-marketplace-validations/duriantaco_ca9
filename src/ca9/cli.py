@@ -13,9 +13,11 @@ except ImportError:
     sys.exit(1)
 
 from ca9 import __version__
+from ca9.artifacts.fetch import DEFAULT_MAX_EXTRACTED_FILES
 from ca9.config import find_config, load_config
 from ca9.coverage_provider import resolve_coverage
 from ca9.engine import analyze
+from ca9.guard.cli import guard_group
 from ca9.models import Report
 from ca9.parsers import detect_parser
 from ca9.policy import apply_policy
@@ -69,7 +71,10 @@ def _output_report(
         from ca9.remediation import generate_remediation_plan, remediation_plan_to_dict
 
         plan = generate_remediation_plan(report)
-        text = json.dumps(remediation_plan_to_dict(plan), indent=2)
+        payload = remediation_plan_to_dict(plan)
+        if report.scan_coverage:
+            payload["scan_coverage"] = report.scan_coverage.to_dict()
+        text = json.dumps(payload, indent=2)
         if output_path:
             output_path.write_text(text)
         else:
@@ -295,6 +300,120 @@ def setup_shell_cmd(
         click.echo(format_shell_setup(result))
 
 
+@setup_group.command(name="claude")
+@click.option("--print", "print_only", is_flag=True, help="Print hook JSON without editing.")
+@click.option("--install", is_flag=True, help="Install the ca9 PreToolUse hook.")
+@click.option(
+    "--scope",
+    type=click.Choice(["user", "project"]),
+    default="user",
+    show_default=True,
+    help="Target ~/.claude/settings.json (user) or .claude/settings.local.json (project).",
+)
+@click.option(
+    "--settings",
+    "settings_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Explicit Claude settings JSON path.",
+)
+@click.option(
+    "-f",
+    "--format",
+    "output_format",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    show_default=True,
+)
+def setup_claude_cmd(
+    print_only: bool,
+    install: bool,
+    scope: str,
+    settings_path: Path | None,
+    output_format: str,
+) -> None:
+    """Print or install the ca9 PreToolUse supply-chain guardrail hook for Claude Code."""
+    from ca9.guard.setup import (
+        claude_setup_snippet,
+        default_claude_settings_path,
+        install_claude_hook,
+    )
+
+    if print_only == install:
+        raise click.ClickException("choose exactly one of --print or --install")
+    if print_only:
+        click.echo(claude_setup_snippet(), nl=False)
+        return
+    target = settings_path or default_claude_settings_path(scope=scope)
+    try:
+        result = install_claude_hook(target)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    if output_format == "json":
+        click.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        click.echo(f"Claude Code hook {result.action}: {result.settings_path}")
+        if result.backup_path:
+            click.echo(f"Backup written to: {result.backup_path}")
+
+
+@setup_group.command(name="cursor")
+@click.option("--print", "print_only", is_flag=True, help="Print hook JSON without editing.")
+@click.option("--install", is_flag=True, help="Install the ca9 beforeShellExecution hook.")
+@click.option(
+    "--scope",
+    type=click.Choice(["project", "user"]),
+    default="project",
+    show_default=True,
+    help="Target .cursor/hooks.json (project) or ~/.cursor/hooks.json (user).",
+)
+@click.option(
+    "--path",
+    "hooks_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Explicit Cursor hooks.json path.",
+)
+@click.option(
+    "-f",
+    "--format",
+    "output_format",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    show_default=True,
+)
+def setup_cursor_cmd(
+    print_only: bool,
+    install: bool,
+    scope: str,
+    hooks_path: Path | None,
+    output_format: str,
+) -> None:
+    """Print or install the ca9 supply-chain guardrail hook for Cursor."""
+    from ca9.guard.setup import (
+        cursor_setup_snippet,
+        default_cursor_hooks_path,
+        install_cursor_hook,
+    )
+
+    if print_only == install:
+        raise click.ClickException("choose exactly one of --print or --install")
+    if print_only:
+        click.echo(cursor_setup_snippet(), nl=False)
+        return
+    target = hooks_path or default_cursor_hooks_path(scope=scope)
+    try:
+        result = install_cursor_hook(target)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    if output_format == "json":
+        click.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        click.echo(f"Cursor hook {result.action}: {result.settings_path}")
+        if result.backup_path:
+            click.echo(f"Backup written to: {result.backup_path}")
+
+
 @main.group(name="teardown")
 def teardown_group() -> None:
     """Remove ca9-owned integrations."""
@@ -325,6 +444,86 @@ def teardown_shell_cmd(profile_path: Path | None, output_format: str) -> None:
         click.echo(json.dumps(result.to_dict(), indent=2))
     else:
         click.echo(format_shell_teardown(result))
+
+
+@teardown_group.command(name="claude")
+@click.option(
+    "--scope",
+    type=click.Choice(["user", "project"]),
+    default="user",
+    show_default=True,
+)
+@click.option(
+    "--settings",
+    "settings_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+)
+@click.option(
+    "-f",
+    "--format",
+    "output_format",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    show_default=True,
+)
+def teardown_claude_cmd(
+    scope: str,
+    settings_path: Path | None,
+    output_format: str,
+) -> None:
+    """Remove the ca9 guard hook from Claude Code settings."""
+    from ca9.guard.setup import default_claude_settings_path, teardown_claude_hook
+
+    target = settings_path or default_claude_settings_path(scope=scope)
+    try:
+        result = teardown_claude_hook(target)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    if output_format == "json":
+        click.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        click.echo(f"Claude Code hook {result.action}: {result.settings_path}")
+
+
+@teardown_group.command(name="cursor")
+@click.option(
+    "--scope",
+    type=click.Choice(["project", "user"]),
+    default="project",
+    show_default=True,
+)
+@click.option(
+    "--path",
+    "hooks_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+)
+@click.option(
+    "-f",
+    "--format",
+    "output_format",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    show_default=True,
+)
+def teardown_cursor_cmd(
+    scope: str,
+    hooks_path: Path | None,
+    output_format: str,
+) -> None:
+    """Remove the ca9 guard hook from Cursor hooks.json."""
+    from ca9.guard.setup import default_cursor_hooks_path, teardown_cursor_hook
+
+    target = hooks_path or default_cursor_hooks_path(scope=scope)
+    try:
+        result = teardown_cursor_hook(target)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    if output_format == "json":
+        click.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        click.echo(f"Cursor hook {result.action}: {result.settings_path}")
 
 
 @main.group(name="doctor")
@@ -1069,7 +1268,13 @@ def inventory_cmd(
     "--scan-workflows/--no-scan-workflows",
     default=True,
     show_default=True,
-    help="Scan local GitHub Actions workflows for risky trust boundaries.",
+    help="Scan local CI workflows and publish jobs for risky trust boundaries.",
+)
+@click.option(
+    "--scan-agent-configs/--no-scan-agent-configs",
+    default=True,
+    show_default=True,
+    help="Scan committed AI agent, IDE, and MCP config files (.claude, .cursor, .vscode, .mcp.json).",
 )
 @click.pass_context
 def protect_cmd(
@@ -1080,8 +1285,9 @@ def protect_cmd(
     output_path: Path | None,
     policy_path: Path | None,
     scan_workflows: bool,
+    scan_agent_configs: bool,
 ) -> None:
-    """Report whether this repository's dependency installs are protected."""
+    """Report repository supply-chain, CI publish-job, and AI agent trust posture."""
     from ca9.package_feed import FeedError
     from ca9.package_policy import load_effective_package_policy, validate_package_policy
     from ca9.protect import (
@@ -1107,6 +1313,7 @@ def protect_cmd(
             repo_path,
             package_policy,
             scan_workflows=scan_workflows,
+            scan_agent_configs=scan_agent_configs,
         )
     except (FeedError, ValueError) as exc:
         raise click.ClickException(str(exc)) from None
@@ -1197,6 +1404,17 @@ def protect_cmd(
     help="Download/unpack package artifacts and run static malicious-package heuristics.",
 )
 @click.option(
+    "--pnpm-registry",
+    help="Trusted HTTPS registry to look up pnpm artifacts with a hash and no archive URL.",
+)
+@click.option(
+    "--max-pnpm-resolutions",
+    type=click.IntRange(min=0),
+    default=100,
+    show_default=True,
+    help="Maximum distinct pnpm artifact pins to look up from --pnpm-registry.",
+)
+@click.option(
     "--scan-workflows",
     is_flag=True,
     default=False,
@@ -1214,6 +1432,13 @@ def protect_cmd(
     default=100,
     show_default=True,
     help="Maximum artifact download size for --scan-artifacts.",
+)
+@click.option(
+    "--max-artifact-entries",
+    type=click.IntRange(1, 20_000),
+    default=DEFAULT_MAX_EXTRACTED_FILES,
+    show_default=True,
+    help="Maximum entries, including directories, to unpack per artifact.",
 )
 @click.option(
     "--local-artifact-root",
@@ -1240,7 +1465,7 @@ def protect_cmd(
     "--offline",
     is_flag=True,
     default=False,
-    help="Use cached OSV data for --malware-query; cannot scan publisher changes.",
+    help="Use cached OSV data, skip pnpm registry lookups, and disable publisher scans.",
 )
 @click.option(
     "--refresh-cache",
@@ -1268,9 +1493,12 @@ def vet_cmd(
     malware_query: bool,
     scan_publisher_changes: bool,
     scan_artifacts: bool,
+    pnpm_registry: str | None,
+    max_pnpm_resolutions: int,
     scan_workflows: bool,
     allow_unhashed_downloads: bool,
     max_artifact_mb: int,
+    max_artifact_entries: int,
     local_artifact_roots: tuple[Path, ...],
     denied_licenses: tuple[str, ...],
     require_known_license: bool,
@@ -1335,7 +1563,11 @@ def vet_cmd(
         except FeedError as exc:
             raise click.ClickException(str(exc)) from None
     if package_policy.malware.enabled:
-        from ca9.package_feed import FeedError, package_malware_findings
+        from ca9.package_feed import (
+            FeedError,
+            package_malware_findings,
+            package_suspicious_findings,
+        )
 
         try:
             malware_findings, malware_feed_warnings = package_malware_findings(
@@ -1344,6 +1576,12 @@ def vet_cmd(
             )
             policy_findings.extend(malware_findings)
             feed_warnings.extend(malware_feed_warnings)
+            suspicious_findings, suspicious_warnings = package_suspicious_findings(
+                inventory.packages,
+                package_policy,
+            )
+            policy_findings.extend(suspicious_findings)
+            feed_warnings.extend(suspicious_warnings)
         except FeedError as exc:
             raise click.ClickException(str(exc)) from None
 
@@ -1358,7 +1596,11 @@ def vet_cmd(
         packages_by_ecosystem: dict[str, list[tuple[str, str]]] = {}
         for package in inventory.packages:
             ecosystem = package.ecosystem.lower()
-            if ecosystem not in {"pypi", "npm"} or not package.version:
+            if (
+                package.metadata.get("local_workspace")
+                or ecosystem not in {"pypi", "npm"}
+                or not package.version
+            ):
                 continue
             packages_by_ecosystem.setdefault(ecosystem, []).append((package.name, package.version))
 
@@ -1382,6 +1624,7 @@ def vet_cmd(
     artifact_warnings = [*policy_warnings, *feed_warnings, *publisher_warnings]
     artifact_scans = 0
     skipped_artifacts = 0
+    artifact_coverage: dict[str, dict[str, Any]] = {}
     workflow_findings = []
     artifact_scan_requested = scan_artifacts or bool(denied_licenses) or require_known_license
     if artifact_scan_requested:
@@ -1396,14 +1639,19 @@ def vet_cmd(
             ArtifactScanConfig(
                 allow_unhashed_downloads=allow_unhashed_downloads,
                 max_artifact_bytes=max_artifact_mb * 1024 * 1024,
+                max_extracted_files=max_artifact_entries,
                 allowed_local_roots=(
                     Path(repo_path).resolve(),
                     *(root.resolve() for root in local_artifact_roots),
                 ),
                 trusted_indexes=(*trusted_indexes, *package_policy.registries.allow),
+                denied_indexes=package_policy.registries.deny,
                 private_indexes=private_indexes,
                 resolve_pypi_artifacts=True,
                 internal_package_patterns=internal_package_patterns,
+                pnpm_registry=pnpm_registry,
+                max_pnpm_resolutions=max_pnpm_resolutions,
+                pnpm_resolution_offline=offline,
             ),
         )
         artifact_findings = [*artifact_result.findings]
@@ -1422,6 +1670,8 @@ def vet_cmd(
         ]
         artifact_scans = artifact_result.scanned_artifacts
         skipped_artifacts = artifact_result.skipped_artifacts
+        if artifact_result.pnpm_artifacts:
+            artifact_coverage["pnpm"] = artifact_result.pnpm_artifacts
 
     if scan_workflows:
         from ca9.analyzers.github_actions import analyze_github_actions_workflows
@@ -1453,6 +1703,7 @@ def vet_cmd(
         extra_warnings=artifact_warnings,
         artifact_scans=artifact_scans,
         skipped_artifacts=skipped_artifacts,
+        artifact_coverage=artifact_coverage,
     )
 
     if output_format == "json":
@@ -1792,7 +2043,7 @@ def ingest_sarif_cmd(
     "--new-only",
     is_flag=True,
     default=False,
-    help="Only gate on reachable or inconclusive findings not present in --baseline.",
+    help="Gate on new findings and findings that have become reachable.",
 )
 @click.pass_context
 def check(
@@ -1851,6 +2102,8 @@ def check(
 
     vulnerabilities = parser.parse(data)
 
+    source_name = getattr(parser, "source_name", None)
+
     if not vulnerabilities:
         if output_format == "table":
             message = "No vulnerabilities found in the report.\n"
@@ -1865,6 +2118,7 @@ def check(
                 repo_path=str(repo_path),
                 coverage_path=str(coverage_path) if coverage_path else None,
                 proof_standard=proof_standard,
+                input_source=source_name,
             )
             _output_report(
                 empty_report,
@@ -1886,6 +2140,7 @@ def check(
         threat_intel=threat_intel,
         otel_traces_path=otel_traces_path,
     )
+    report.input_source = source_name
 
     if runtime_ctx_path:
         from ca9.runtime_context import apply_runtime_context, load_runtime_context
@@ -2057,7 +2312,7 @@ def check(
     "--new-only",
     is_flag=True,
     default=False,
-    help="Only gate on reachable or inconclusive findings not present in --baseline.",
+    help="Gate on new findings and findings that have become reachable.",
 )
 @click.pass_context
 def scan(
@@ -2086,7 +2341,7 @@ def scan(
     new_only: bool,
 ) -> None:
     """Scan repository dependency versions via OSV.dev."""
-    from ca9.scanner import query_osv_batch, resolve_scan_inventory
+    from ca9.scanner import scan_repository
 
     repo_path = _resolve_option(ctx, "repo_path", repo_path)
     coverage_path = _resolve_option(ctx, "coverage_path", coverage_path)
@@ -2107,96 +2362,61 @@ def scan(
         auto_generate=bool(auto_coverage) and not no_auto_coverage,
     )
 
-    inventory = resolve_scan_inventory(
-        repo_path,
-        allow_environment_fallback=allow_env_fallback,
-    )
-
-    if inventory.source == "repo":
-        click.echo(
-            "Scanning repo dependency inventory "
-            f"({len(inventory.packages)} package(s), {inventory.pinned_dependencies} exact pin(s), "
-            f"{inventory.environment_fallbacks} environment fallback(s))...",
-            err=True,
-        )
-    elif inventory.source == "environment":
-        click.echo(
-            f"No resolvable repo inventory found. Falling back to {len(inventory.packages)} installed package(s)...",
-            err=True,
-        )
-    else:
-        click.echo("No exact repo dependency versions found to scan.", err=True)
-
-    for warning in inventory.warnings:
-        click.echo(f"ca9: {warning}", err=True)
-
-    if not inventory.packages:
-        from ca9.models import Report
-
-        report = Report(results=[], repo_path=str(repo_path), warnings=list(inventory.warnings))
-        _output_report(
-            report,
-            output_format,
-            output_path,
-            verbose=verbose,
-            show_confidence=show_confidence,
-            show_evidence_source=show_evidence_source,
-        )
-        return
-
+    click.echo("Scanning repo dependency inventory...", err=True)
     try:
-        vulnerabilities = query_osv_batch(
-            list(inventory.packages),
+        vulnerabilities, inventory = scan_repository(
+            repo_path,
             offline=offline,
             refresh_cache=refresh_cache,
             max_workers=max_osv_workers,
+            allow_environment_fallback=allow_env_fallback,
         )
-    except (ConnectionError, ValueError) as e:
-        raise click.ClickException(str(e)) from None
+    except (ConnectionError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
 
-    if not vulnerabilities:
-        from ca9.models import Report
+    coverage = inventory.coverage()
+    if vulnerabilities:
+        click.echo(
+            f"Found {len(vulnerabilities)} known vulnerabilities. Analyzing reachability...",
+            err=True,
+        )
+        report = analyze(
+            vulnerabilities,
+            repo_path,
+            coverage_path,
+            proof_standard=proof_standard,
+            scan_capabilities=capabilities,
+            trace_exploit_paths=trace_paths,
+            threat_intel=threat_intel,
+            otel_traces_path=otel_traces_path,
+        )
+        if runtime_ctx_path:
+            from ca9.runtime_context import apply_runtime_context, load_runtime_context
 
-        click.echo("No known vulnerabilities found in scanned packages.")
-        report = Report(results=[], repo_path=str(repo_path), warnings=list(inventory.warnings))
-        _output_report(
+            runtime_ctx = load_runtime_context(runtime_ctx_path)
+            report = apply_runtime_context(report, runtime_ctx)
+
+        report = apply_policy(
             report,
-            output_format,
-            output_path,
-            verbose=verbose,
-            show_confidence=show_confidence,
-            show_evidence_source=show_evidence_source,
+            accepted_risks_path=accepted_risks_path,
+            baseline_path=baseline_path,
+            new_only=new_only,
         )
-        return
+    else:
+        report = Report(results=[], repo_path=str(repo_path), proof_standard=proof_standard)
+        if coverage.complete:
+            click.echo("No known vulnerabilities found in scanned packages.", err=True)
 
-    click.echo(
-        f"Found {len(vulnerabilities)} known vulnerabilities. Analyzing reachability...", err=True
-    )
-    report = analyze(
-        vulnerabilities,
-        repo_path,
-        coverage_path,
-        proof_standard=proof_standard,
-        scan_capabilities=capabilities,
-        trace_exploit_paths=trace_paths,
-        threat_intel=threat_intel,
-        otel_traces_path=otel_traces_path,
-    )
-    if inventory.warnings:
-        report.warnings = list(inventory.warnings) + report.warnings
-
-    if runtime_ctx_path:
-        from ca9.runtime_context import apply_runtime_context, load_runtime_context
-
-        runtime_ctx = load_runtime_context(runtime_ctx_path)
-        report = apply_runtime_context(report, runtime_ctx)
-
-    report = apply_policy(
-        report,
-        accepted_risks_path=accepted_risks_path,
-        baseline_path=baseline_path,
-        new_only=new_only,
-    )
+    report.input_source = "osv"
+    report.scan_coverage = coverage
+    scan_warnings = list(inventory.warnings)
+    if not coverage.complete:
+        scan_warnings = ["Incomplete dependency scan. " + " ".join(scan_warnings)]
+    report.warnings = scan_warnings + report.warnings
+    # Human-readable reports already display these warnings.
+    if output_path or output_format not in ("table", "markdown", "html"):
+        for warning in scan_warnings:
+            click.echo(f"ca9: {warning}", err=True)
 
     _output_report(
         report,
@@ -2373,7 +2593,14 @@ def cap_gate_cmd(diff_path: Path, policy_path: str) -> None:
         raise click.ClickException(result["error"])
 
     for rule in result.get("triggered_rules", []):
-        symbol = "FAIL" if rule["action"] == "block" else "WARN"
+        if rule["action"] == "block" or (
+            rule["action"] == "require_approval" and not rule.get("approved")
+        ):
+            symbol = "FAIL"
+        elif rule["action"] == "require_approval" and rule.get("approved"):
+            symbol = "APPROVED"
+        else:
+            symbol = "WARN"
         click.echo(f"  [{symbol}] {rule['id']}: {rule['message']}", err=True)
 
     decision = result["decision"]
@@ -2505,7 +2732,7 @@ def vex_diff_cmd(base_path: Path, head_path: Path, output_path: Path | None) -> 
     "--new-only",
     is_flag=True,
     default=False,
-    help="Only gate on reachable or inconclusive findings not present in --baseline.",
+    help="Gate on new findings and findings that have become reachable.",
 )
 def action_plan_cmd(
     sca_report: Path,
@@ -2729,6 +2956,7 @@ def enrich_sbom_cmd(
 
 
 main.add_command(review_cmd)
+main.add_command(guard_group)
 
 
 if __name__ == "__main__":

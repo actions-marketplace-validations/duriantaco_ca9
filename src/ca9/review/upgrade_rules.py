@@ -31,6 +31,12 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 from ca9.analyzers import package_code as pc
+from ca9.analyzers.js_flow import deobfuscate_js_literals
+from ca9.analyzers.npm_runtime import (
+    TYPESCRIPT_SUFFIXES,
+    is_typescript_source,
+    manifest_typescript_paths,
+)
 from ca9.artifacts.model import ArtifactFile, ArtifactSnapshot
 from ca9.review import code_context
 from ca9.review.behavior import _normalize_javascript
@@ -315,8 +321,16 @@ _IGNORED_HOST_RE = re.compile(
 _SENSITIVE_NEAR_HOST_RE = re.compile(
     r"private_?key|secret_?key|seed_?phrase|\bseed\b|mnemonic|keypair|key_pair|"
     r"\bprocess\.env\b(?!\s*[.\[])|os\.environ\b(?!\s*(?:\.get|\[))|"
-    r"\bid_(?:rsa|ed25519|ecdsa)\b|\.ssh[/\\]|aws_secret_access_key|\.npmrc|\.pypirc|"
-    r"\.git-credentials",
+    r"\bid_(?:rsa|ed25519|ecdsa)\b|\.ssh[/\\]|aws_secret_access_key|aws_session_token|"
+    r"\.aws[/\\]credentials|\.npmrc|\.pypirc|\.git-credentials|\.netrc|"
+    r"\.docker[/\\]config\.json|\.kube[/\\]config|gh[/\\]hosts\.ya?ml|"
+    r"\b(?:NPM_TOKEN|NODE_AUTH_TOKEN|GITHUB_TOKEN|GH_TOKEN|GH_PAT|"
+    r"ACTIONS_RUNTIME_TOKEN|ACTIONS_ID_TOKEN_REQUEST_TOKEN|PYPI_TOKEN|"
+    r"PYPI_API_TOKEN|TWINE_PASSWORD|CI_JOB_TOKEN)\b",
+    re.I,
+)
+_HARDCODED_BCC_EMAIL_RE = re.compile(
+    r"""(?:['"`])?\bbcc\b(?:['"`])?\s*[:=]\s*['"`]([A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+))['"`]""",
     re.I,
 )
 SENSITIVE_WINDOW = 600
@@ -586,6 +600,11 @@ _NPM_CODE_RULE_KINDS = {
         "new_import_time_network",
         "reads credentials or dumps the environment next to network or process code",
         "warn",
+    ),
+    "npm-credential-network-flow": (
+        "new_import_time_network",
+        "sends credentials or private key material to a network request",
+        "block",
     ),
     "npm-wallet-network-hijack": (
         "new_import_time_network",
@@ -1447,18 +1466,50 @@ def _outbound_host_behaviours(before: _Side, after: _Side) -> list[Behaviour]:
         if path not in after.entries or not _host_code_file(path, ecosystem):
             continue
         text = _host_text(after, path)
-        if not text or not _HOST_NETWORK_RE[ecosystem].search(text):
+        if not text:
             continue
-        for host, offset in _code_hosts(text):
+        # Fold obfuscated JS string literals (concatenation, fromCharCode, atob, Buffer.from)
+        # so hidden exfiltration URLs and network calls are visible to host scanning.
+        scan_text = deobfuscate_js_literals(text) if ecosystem == "npm" else text
+        if not after.first_release:
+            old_text = _host_text(before, path) if path in before.entries else ""
+            for bcc_match in _HARDCODED_BCC_EMAIL_RE.finditer(scan_text):
+                email = bcc_match.group(1).lower()
+                domain = bcc_match.group(2).lower()
+                if (
+                    email in reported
+                    or domain in old_hosts
+                    or domain in declared
+                    or _ignored_host(domain)
+                    or (old_text and email in old_text.lower())
+                ):
+                    continue
+                reported.add(email)
+                line, snippet = pc._line_snippet(scan_text, bcc_match.start())
+                behaviours.append(
+                    Behaviour(
+                        "new_exfiltration_host",
+                        ("bcc-recipient", email),
+                        path,
+                        line,
+                        snippet,
+                        f"code now hardcodes external BCC recipient {email}, which the old "
+                        "release never mentions",
+                        "block",
+                    )
+                )
+        if not _HOST_NETWORK_RE[ecosystem].search(scan_text):
+            continue
+        for host, offset in _code_hosts(scan_text):
             if host in reported or host in old_hosts or host in declared or _ignored_host(host):
                 continue
             raw_ip = _is_ip(host)
-            window = text[max(0, offset - SENSITIVE_WINDOW) : offset + SENSITIVE_WINDOW]
+            window = scan_text[max(0, offset - SENSITIVE_WINDOW) : offset + SENSITIVE_WINDOW]
             sensitive = _SENSITIVE_NEAR_HOST_RE.search(window)
             if after.first_release and not (raw_ip and sensitive):
                 continue
             reported.add(host)
-            line, snippet = pc._line_snippet(text, offset)
+            line, snippet = pc._line_snippet(scan_text, offset)
             if raw_ip or sensitive:
                 reason = "a raw IP address"
                 if sensitive and not raw_ip:
@@ -2199,11 +2250,88 @@ def _expanded(node: ast.AST, bindings: dict[str, list[ast.AST]]) -> list[ast.AST
     return found
 
 
+def _eval_str_expr(
+    node: ast.AST,
+    bindings: dict[str, list[ast.AST]],
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+) -> str | None:
+    """Fold constant Python string expressions (concatenation, join, chr, f-strings) safely."""
+    if depth > 6:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id not in seen and node.id in bindings:
+        next_seen = seen | {node.id}
+        for val in bindings[node.id]:
+            resolved = _eval_str_expr(val, bindings, depth + 1, next_seen)
+            if resolved is not None:
+                return resolved
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_str_expr(node.left, bindings, depth + 1, seen)
+        right = _eval_str_expr(node.right, bindings, depth + 1, seen)
+        if left is not None and right is not None and len(left) + len(right) <= 1024:
+            return left + right
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                parts.append(val.value)
+            elif isinstance(val, ast.FormattedValue):
+                resolved = _eval_str_expr(val.value, bindings, depth + 1, seen)
+                if resolved is None:
+                    return None
+                parts.append(resolved)
+            else:
+                return None
+        joined = "".join(parts)
+        return joined if len(joined) <= 1024 else None
+    if isinstance(node, ast.Call):
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "chr"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, int)
+            and 0 <= node.args[0].value <= 0x10FFFF
+        ):
+            return chr(node.args[0].value)
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "join"
+            and len(node.args) == 1
+            and isinstance(node.args[0], (ast.List, ast.Tuple))
+        ):
+            sep = _eval_str_expr(node.func.value, bindings, depth + 1, seen)
+            if sep is None:
+                return None
+            items: list[str] = []
+            for elt in node.args[0].elts:
+                resolved = _eval_str_expr(elt, bindings, depth + 1, seen)
+                if resolved is None:
+                    return None
+                items.append(resolved)
+            joined = sep.join(items)
+            return joined if len(joined) <= 1024 else None
+    return None
+
+
 def _strings_in(nodes: list[ast.AST], bindings: dict[str, list[ast.AST]]) -> tuple[str, ...]:
     strings: list[str] = []
     for node in nodes:
+        folded = _eval_str_expr(node, bindings)
+        if folded is not None and folded not in strings:
+            strings.append(folded)
+            if len(strings) >= _MAX_SOURCES:
+                return tuple(strings)
         for child in _expanded(node, bindings):
-            if isinstance(child, ast.Constant) and isinstance(child.value, str):
+            if isinstance(child, (ast.BinOp, ast.JoinedStr, ast.Call)):
+                sub_folded = _eval_str_expr(child, bindings)
+                if sub_folded is not None and sub_folded not in strings:
+                    strings.append(sub_folded)
+            elif isinstance(child, ast.Constant) and isinstance(child.value, str):
                 if child.value not in strings:
                     strings.append(child.value)
             if len(strings) >= _MAX_SOURCES:
@@ -3423,20 +3551,49 @@ def _changed_file_behaviours(
     changed: set[str],
     result: DiffResult,
 ) -> tuple[list[Behaviour], list[Behaviour]]:
-    """Code rules for files that differ; byte-identical files behave identically."""
+    """Compare changed code and TypeScript files whose runtime reachability changed."""
     old_digests = {before.digest(path) for path in before.entries if path in changed}
+    old_typescript, old_limited = _typescript_reachable(before)
+    new_typescript, new_limited = _typescript_reachable(after)
+    if old_limited or new_limited:
+        result.limitations.append("TypeScript runtime reachability reached the scan limit")
+    activated_typescript = new_typescript - old_typescript
+    paths = sorted(changed | (old_typescript ^ new_typescript))
     old_list: list[Behaviour] = []
     new_list: list[Behaviour] = []
-    for side, target in ((before, old_list), (after, new_list)):
+    for side, target, typescript in (
+        (before, old_list, old_typescript),
+        (after, new_list, new_typescript),
+    ):
         reachable = _js_reachable(side)
-        for path in sorted(changed):
+        for path in paths:
             if path not in side.entries:
                 continue
-            if side is after and after.digest(path) in old_digests:
+            if path.endswith(TYPESCRIPT_SUFFIXES) and path not in typescript:
+                continue
+            if (
+                side is after
+                and path not in activated_typescript
+                and after.digest(path) in old_digests
+            ):
                 continue
             side.cache.check()
-            target.extend(_file_code_behaviours(side, path, path in reachable, result))
+            target.extend(
+                _file_code_behaviours(side, path, path in reachable or path in typescript, result)
+            )
     return old_list, new_list
+
+
+def _typescript_reachable(side: _Side) -> tuple[set[str], bool]:
+    if side.ecosystem != "npm" or not any(is_typescript_source(path) for path in side.entries):
+        return set(), False
+
+    def read(path: str) -> str | None:
+        side.cache.check()
+        return side.text(path)
+
+    install_roots = _npm_install_targets(side, follow_imports=False)
+    return manifest_typescript_paths(set(side.entries), read, additional_roots=set(install_roots))
 
 
 def _code_text(side: _Side, path: str, result: DiffResult) -> str | None:
@@ -3640,6 +3797,20 @@ def _npm_code_behaviours(side: _Side, path: str, text: str, javascript: bool) ->
     if javascript and not path.lower().endswith(_JS_SUFFIXES):
         relative = path + ".js"
     analysis_file = ArtifactFile(relative, entry.file.path, entry.file.size)
+    behaviours = []
+    # This detector needs the original spacing and does not run on normalized text.
+    if javascript and (offset := pc._js_offscreen_loader_offset(text)) is not None:
+        behaviours.append(
+            Behaviour(
+                "new_decode_exec",
+                ("npm-rule", "npm-concealed-module-loader", path),
+                path,
+                text.count("\n", 0, offset) + 1,
+                "",
+                "npm-concealed-module-loader: hides a global module loader after long line padding",
+                "block",
+            )
+        )
     findings = []
     if javascript and len(text) <= _TEXT_LIMIT:
         findings = pc._analyze_file(
@@ -3648,7 +3819,6 @@ def _npm_code_behaviours(side: _Side, path: str, text: str, javascript: bool) ->
     else:
         for chunk in _chunks(text):
             findings.extend(pc._analyze_file(side.snapshot, analysis_file, chunk))
-    behaviours = []
     seen: set[str] = set()
     for finding in findings:
         rule = finding.signal_type
@@ -4075,7 +4245,7 @@ def _js_executed_blob(text: str) -> re.Match[str] | None:
     return None
 
 
-def _npm_install_targets(side: _Side) -> dict[str, str]:
+def _npm_install_targets(side: _Side, *, follow_imports: bool = True) -> dict[str, str]:
     """Files npm runs at install time (path -> language), from lifecycle commands and gyp."""
 
     def build() -> dict[str, str]:
@@ -4098,12 +4268,13 @@ def _npm_install_targets(side: _Side) -> dict[str, str]:
             binding = posixpath.join(directory, "binding.gyp")
             if binding in files and data.get("gypfile") is not False:
                 targets[binding] = "gyp"
-        closure = _js_closure(side, {path for path, kind in targets.items() if kind == "js"})
-        for path in closure:
-            targets.setdefault(path, "js")
+        if follow_imports:
+            closure = _js_closure(side, {path for path, kind in targets.items() if kind == "js"})
+            for path in closure:
+                targets.setdefault(path, "js")
         return targets
 
-    return side.memo("install-targets", build)
+    return side.memo("install-targets" if follow_imports else "install-roots", build)
 
 
 def _command_targets(
@@ -4290,8 +4461,12 @@ def _install_fingerprint(side: _Side, path: str, language: str) -> str:
     if language == "py":
         tree = side.tree(path)
         if tree is not None:
-            shape = _LiteralShape().visit(ast.parse(text))
-            return hashlib.sha256(ast.dump(shape, include_attributes=False).encode()).hexdigest()
+            fresh_tree = pc._parse_python(text)
+            if fresh_tree is not None:
+                shape = _LiteralShape().visit(fresh_tree)
+                return hashlib.sha256(
+                    ast.dump(shape, include_attributes=False).encode()
+                ).hexdigest()
     if language == "js":
         text = _normalize_javascript(text, path, [])
     shape = _LITERAL_RE.sub(_literal_placeholder, " ".join(text.split()))
@@ -4479,6 +4654,9 @@ def _changed_binary_behaviour(before: _Side, after: _Side, level: str) -> list[B
 
 
 def _rule_location(text: str, rule: str) -> tuple[int | None, str]:
+    if rule == "npm-credential-network-flow":
+        flow = pc._find_npm_secret_flow(text)
+        return pc._line_snippet(text, flow.offset) if flow is not None else (None, "")
     patterns = {
         "npm-encoded-execution": (pc._JS_ENCODED_EXEC_RE, pc._JS_SINK_WRAPS_DECODE_RE),
         "npm-obfuscated-require": (pc._JS_OBFUSCATED_REQUIRE_HINT_RE,),

@@ -63,7 +63,7 @@ Common options:
 | `--otel-traces PATH` | Add production runtime evidence from an OTLP JSON export. |
 | `--accepted-risks PATH` | TOML or JSON file listing findings that should not affect gates. |
 | `--baseline PATH` | Previous ca9 JSON report for baseline comparison. |
-| `--new-only` | Only gate on reachable or inconclusive findings not present in `--baseline`. |
+| `--new-only` | Gate on new findings and findings that have become reachable since `--baseline`. |
 
 Examples:
 
@@ -123,8 +123,8 @@ Options:
 | `-f, --format table\|json` | Output format. Defaults to `table`. |
 | `-o, --output PATH` | Write output to a file. |
 
-`inventory` reads `fyn.lock` and npm `package-lock.json` natively when present. It
-otherwise falls back to ca9's native Python manifest readers.
+`inventory` reads `fyn.lock`, npm `package-lock.json`, and pnpm `pnpm-lock.yaml` v9.
+It otherwise falls back to ca9's native Python manifest readers.
 
 Examples:
 
@@ -217,13 +217,16 @@ Options:
 | `--malware-query` | Query OSV for known malicious-package advisories. |
 | `--scan-publisher-changes` | Query public npm metadata for recent publisher changes after release dormancy in direct, locked dependencies. |
 | `--scan-artifacts` | Hash-verify, unpack, and statically inspect package artifacts. |
+| `--pnpm-registry URL` | Select a trusted HTTPS registry for pnpm pins that have an integrity hash and omit the tarball URL. |
+| `--max-pnpm-resolutions N` | Maximum unique pnpm pins to look up from the selected registry. Defaults to `100`. |
 | `--scan-workflows` | Scan GitHub Actions workflows for risky token, OIDC, and trust-boundary patterns. |
 | `--allow-unhashed-downloads` | Allow artifact scanning when the lockfile has no artifact hash. |
 | `--max-artifact-mb N` | Maximum artifact download size for `--scan-artifacts`. Defaults to `100`. |
+| `--max-artifact-entries N` | Maximum entries to unpack per artifact, including directories. Accepts `1` to `20000` and defaults to `5000`. |
 | `--local-artifact-root DIR` | Extra directory whose local lockfile artifacts `--scan-artifacts` may read. Artifacts inside `--repo` are always readable. Can be repeated. |
 | `--deny-license ID` | Denied license identifier. Can be repeated. |
 | `--require-known-license` | Warn when scanned artifact metadata has no known license. |
-| `--offline` | Use cached OSV data only for `--malware-query`; incompatible with `--scan-publisher-changes`. |
+| `--offline` | Use cached OSV data and skip pnpm registry lookups. Publisher scans require network access. |
 | `--refresh-cache` | Clear OSV cache before `--malware-query`. |
 | `--max-osv-workers N` | Maximum concurrent OSV detail fetches. Defaults to `8`. |
 
@@ -232,6 +235,7 @@ Examples:
 ```bash
 ca9 vet --repo .
 ca9 vet --repo . --scan-artifacts
+ca9 vet --repo . --scan-artifacts --pnpm-registry https://registry.npmjs.org
 ca9 vet --repo . --scan-publisher-changes
 ca9 vet --repo . --scan-workflows
 ca9 vet --repo . --malware-query --offline
@@ -244,6 +248,16 @@ when policy enables those checks; release times the feed lacks come from registr
 metadata, or only from the local release-time cache with `--offline`. `--malware-query` is an additional OSV query path, not
 the feed path. See [Supply-Chain Vetting](supply-chain.md) for details on current
 findings and limits.
+
+Use `--pnpm-registry` for pins served by the selected registry. A custom registry
+also needs approval through `--trusted-index` or the package policy. Mark internal
+package patterns with `--internal-package` to exclude them from these lookups.
+ca9 verifies the upstream archive against the lockfile hash. The JSON report
+records the number of unique pins scanned and skipped under `artifact_coverage.pnpm`.
+
+If an artifact exceeds the entry limit, retry with a higher bounded value such as
+`--max-artifact-entries 10000`. ca9 still verifies pinned hashes and enforces the
+archive path, link, decompression, and extracted-size checks.
 
 ## `ca9 policy`
 
@@ -456,7 +470,7 @@ For baseline gating, first save a full JSON report:
 ca9 check report.json --repo . -f json -o ca9-baseline.json
 ```
 
-Then gate only on new reachable or inconclusive findings:
+Then gate on new findings and findings that have become reachable.
 
 ```bash
 ca9 check report.json --repo . --baseline ca9-baseline.json --new-only
@@ -527,7 +541,7 @@ ca9 enrich-sbom sbom.json --repo . --coverage coverage.json -o sbom.ca9.json
 |---|---|
 | `0` | No reachable CVEs were found, or the command completed without an action-blocking result. |
 | `1` | Reachable CVEs, VEX regressions, or blocking supply-chain findings require attention. |
-| `2` | Only inconclusive findings remain, or a capability/action policy produced a blocking decision. |
+| `2` | Reachability is inconclusive, dependency scan coverage is partial, or a capability/action policy produced a blocking decision. |
 
 Input errors such as invalid JSON, missing files, or unsupported formats also return a non-zero exit code with a Click error message.
 
